@@ -455,6 +455,21 @@ static Object getObjectByPtr(NVDriver *drv, ObjectType type, void *ptr) {
     return ret;
 }
 
+static void freeObjectPayload(Object o) {
+    if (o == NULL || o->obj == NULL) {
+        return;
+    }
+
+    if (o->type == OBJECT_TYPE_SURFACE) {
+        NVSurface *suf = (NVSurface*) o->obj;
+        pthread_cond_destroy(&suf->cond);
+        pthread_mutex_destroy(&suf->mutex);
+    }
+
+    free(o->obj);
+    o->obj = NULL;
+}
+
 static void deleteObject(NVDriver *drv, VAGenericID id) {
     if (id == VA_INVALID_ID) {
         return;
@@ -464,7 +479,7 @@ static void deleteObject(NVDriver *drv, VAGenericID id) {
     ARRAY_FOR_EACH(Object, o, &drv->objects)
         if (o->id == id) {
             remove_element_at(&drv->objects, o_idx);
-            free(o->obj);
+            freeObjectPayload(o);
             free(o);
             //we've found the object, no need to continue
             break;
@@ -474,6 +489,14 @@ static void deleteObject(NVDriver *drv, VAGenericID id) {
 }
 
 static bool destroyContext(NVDriver *drv, NVContext *nvCtx) {
+    // Idempotent: nvTerminate joins resolve threads up-front before the
+    // teardown walks, then deleteAllObjects calls destroyContext again on the
+    // way out. exiting==true after the first call is the marker that the
+    // pthread resources have already been released.
+    if (nvCtx->exiting) {
+        return true;
+    }
+
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), false);
 
     if (nvCtx->decoder != NULL) {
@@ -486,6 +509,8 @@ static bool destroyContext(NVDriver *drv, NVContext *nvCtx) {
         LOG("Waiting for resolve thread to exit");
         int ret = pthread_timedjoin_np(nvCtx->resolveThread, NULL, &timeout);
         LOG("Finished waiting for resolve thread with %d", ret);
+    } else {
+        nvCtx->exiting = true;
     }
 
     free(nvCtx->codecData);
@@ -494,20 +519,30 @@ static bool destroyContext(NVDriver *drv, NVContext *nvCtx) {
     freeBuffer(&nvCtx->sliceOffsets);
     freeBuffer(&nvCtx->bitstreamBuffer);
 
+    pthread_cond_destroy(&nvCtx->resolveCondition);
+    pthread_mutex_destroy(&nvCtx->resolveMutex);
+    pthread_mutex_destroy(&nvCtx->surfaceCreationMutex);
+
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), false);
 
     return true;
 }
 
 static void deleteAllObjects(NVDriver *drv) {
+    // We can't use ARRAY_FOR_EACH here: deleteObject() removes the current
+    // entry, which shifts the rest of the array left. Forward iteration would
+    // then skip every other object, leaving them leaked at terminate. Walk
+    // from the end so removals don't disturb the indices we still need.
     pthread_mutex_lock(&drv->objectCreationMutex);
-    ARRAY_FOR_EACH(Object, o, &drv->objects)
+    while (drv->objects.size > 0) {
+        uint32_t idx = drv->objects.size - 1;
+        Object o = (Object) drv->objects.buf[idx];
         LOG("Found object %d or type %d", o->id, o->type);
         if (o->type == OBJECT_TYPE_CONTEXT) {
             destroyContext(drv, (NVContext*) o->obj);
         }
         deleteObject(drv, o->id);
-    END_FOR_EACH
+    }
     pthread_mutex_unlock(&drv->objectCreationMutex);
 }
 
@@ -1561,10 +1596,17 @@ static VAStatus nvDestroySurfaces(
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
 
+    // detachBackingImageFromSurface may call CUDA destroy paths (for imported
+    // or borrowed BackingImages, and to evict cached entries when the cap is
+    // exceeded), so make sure a CUDA context is current.
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+
+    VAStatus status = VA_STATUS_SUCCESS;
     for (int i = 0; i < num_surfaces; i++) {
         NVSurface *surface = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, surface_list[i]);
         if (!surface) {
-            return VA_STATUS_ERROR_INVALID_SURFACE;
+            status = VA_STATUS_ERROR_INVALID_SURFACE;
+            continue;
         }
 
         LOG_DEBUG("Destroying surface %d (%p)", surface->pictureIdx, surface);
@@ -1574,7 +1616,9 @@ static VAStatus nvDestroySurfaces(
         deleteObject(drv, surface_list[i]);
     }
 
-    return VA_STATUS_SUCCESS;
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
+
+    return status;
 }
 
 static VAStatus nvCreateContext(
@@ -1726,12 +1770,18 @@ static VAStatus nvCreateContext(
     pthread_mutexattr_init(&attrib);
     pthread_mutexattr_settype(&attrib, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&nvCtx->surfaceCreationMutex, &attrib);
+    pthread_mutexattr_destroy(&attrib);
 
     pthread_mutex_init(&nvCtx->resolveMutex, NULL);
     pthread_cond_init(&nvCtx->resolveCondition, NULL);
     int err = pthread_create(&nvCtx->resolveThread, NULL, &resolveSurfaces, nvCtx);
     if (err != 0) {
         LOG("Unable to create resolve thread: %d", err);
+        // The resolve thread never started, so destroyContext's join path is
+        // not safe. Clean up the mutexes/cond we just initialized inline.
+        pthread_cond_destroy(&nvCtx->resolveCondition);
+        pthread_mutex_destroy(&nvCtx->resolveMutex);
+        pthread_mutex_destroy(&nvCtx->surfaceCreationMutex);
         deleteObject(drv, contextObj->id);
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
@@ -2724,7 +2774,11 @@ static VAStatus nvBeginPicture(
     if (surface->context != NULL && surface->context != nvCtx) {
         //this surface was last used on a different context, we need to free up the backing image (it might not be the correct size)
         if (surface->backingImage != NULL) {
+            // Detach can run CUDA cleanup (imported/borrowed images, cache
+            // eviction). Make sure a CUDA context is current.
+            CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
             drv->backend->detachBackingImageFromSurface(drv, surface);
+            CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
         }
         //...and reset the pictureIdx
         surface->pictureIdx = -1;
@@ -3676,6 +3730,33 @@ static VAStatus nvTerminate( VADriverContextP ctx )
     LOG("Terminating %p", ctx);
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+
+    // Stop all resolve threads first: they read surface->backingImage and
+    // may allocate fresh BackingImages on the fly via realiseSurface, which
+    // would race with the surface walks below and produce new entries that
+    // outlive destroyAllBackingImage.
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    ARRAY_FOR_EACH(Object, o, &drv->objects)
+        if (o->type == OBJECT_TYPE_CONTEXT && o->obj != NULL) {
+            destroyContext(drv, (NVContext*) o->obj);
+        }
+    END_FOR_EACH
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+
+    // Imported and borrowed BackingImages are owned by their NVSurface and are
+    // not tracked in drv->images, so destroyAllBackingImage cannot reach them.
+    // Detach them from surfaces here so their FDs and CUDA resources are freed
+    // before we drop the surface objects below.
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    ARRAY_FOR_EACH(Object, o, &drv->objects)
+        if (o->type == OBJECT_TYPE_SURFACE && o->obj != NULL) {
+            NVSurface *surface = (NVSurface*) o->obj;
+            if (surface->backingImage != NULL) {
+                drv->backend->detachBackingImageFromSurface(drv, surface);
+            }
+        }
+    END_FOR_EACH
+    pthread_mutex_unlock(&drv->objectCreationMutex);
 
     drv->backend->destroyAllBackingImage(drv);
 

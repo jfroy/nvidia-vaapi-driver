@@ -465,6 +465,13 @@ static void destroyBackingImage(NVDriver *drv, BackingImage *img) {
     free(img);
 }
 
+// Cap on detached, unborrowed BackingImages cached for re-import (e.g. Chrome
+// re-importing exported dmabufs across stream switches). The cache is held to
+// support FD-keyed reuse, but unbounded growth pins GPU memory and dmabuf FDs
+// across long sessions, so we evict oldest-first when the cache exceeds this
+// many idle entries.
+#define NVD_DETACHED_BACKING_IMAGE_LIMIT 16
+
 static bool pruneDetachedBackingImages(NVDriver *drv) {
     bool pruned = false;
 
@@ -483,6 +490,35 @@ static bool pruneDetachedBackingImages(NVDriver *drv) {
     return pruned;
 }
 
+// Caller must hold drv->imagesMutex. Walks oldest-first (entries are appended,
+// so index 0 is the oldest) and evicts detached, unborrowed BackingImages
+// until at most NVD_DETACHED_BACKING_IMAGE_LIMIT remain.
+static void enforceDetachedBackingImageCacheLimit_locked(NVDriver *drv) {
+    uint32_t detachedCount = 0;
+    ARRAY_FOR_EACH(BackingImage*, it, &drv->images)
+        if (it->surface == NULL && atomic_load(&it->borrowCount) == 0) {
+            detachedCount++;
+        }
+    END_FOR_EACH
+
+    if (detachedCount <= NVD_DETACHED_BACKING_IMAGE_LIMIT) {
+        return;
+    }
+
+    uint32_t toEvict = detachedCount - NVD_DETACHED_BACKING_IMAGE_LIMIT;
+    uint32_t i = 0;
+    while (toEvict > 0 && i < drv->images.size) {
+        BackingImage *it = (BackingImage*) drv->images.buf[i];
+        if (it->surface == NULL && atomic_load(&it->borrowCount) == 0) {
+            destroyBackingImage(drv, it);
+            remove_element_at(&drv->images, i);
+            toEvict--;
+            continue;
+        }
+        i++;
+    }
+}
+
 static void direct_attachBackingImageToSurface(NVSurface *surface, BackingImage *img) {
     surface->backingImage = img;
     img->surface = surface;
@@ -490,18 +526,29 @@ static void direct_attachBackingImageToSurface(NVSurface *surface, BackingImage 
 }
 
 static void direct_detachBackingImageFromSurface(NVDriver *drv, NVSurface *surface) {
-    if (surface->backingImage == NULL) {
-        return;
-    }
-
-    if (surface->backingImage->isExternalBuffer || surface->backingImage->borrowedCudaResources) {
-        destroyBackingImage(drv, surface->backingImage);
-        surface->backingImage = NULL;
-        return;
-    }
-
-    surface->backingImage->surface = NULL;
+    // surface->mutex protects surface->backingImage against concurrent
+    // realisation/export and against the resolve thread, which both read
+    // surface->backingImage to know whether to allocate or copy into it.
+    pthread_mutex_lock(&surface->mutex);
+    BackingImage *img = surface->backingImage;
     surface->backingImage = NULL;
+    pthread_mutex_unlock(&surface->mutex);
+
+    if (img == NULL) {
+        return;
+    }
+
+    if (img->isExternalBuffer || img->borrowedCudaResources) {
+        // Imported BackingImages are not in drv->images. Destroy directly.
+        // Caller is responsible for ensuring a CUDA context is current.
+        destroyBackingImage(drv, img);
+        return;
+    }
+
+    pthread_mutex_lock(&drv->imagesMutex);
+    img->surface = NULL;
+    enforceDetachedBackingImageCacheLimit_locked(drv);
+    pthread_mutex_unlock(&drv->imagesMutex);
 }
 
 static void direct_destroyAllBackingImage(NVDriver *drv) {
